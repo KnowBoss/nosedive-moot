@@ -1,0 +1,58 @@
+name: Moot CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  moot:
+    name: Moot (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Configure Git for test fixtures
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name "Moot CI"
+          git config --global user.email moot-ci@nosedive.invalid
+      - uses: actions/checkout@v5
+        with:
+          path: moot
+          fetch-depth: 0
+          persist-credentials: false
+      # Moot's tsconfig finds core beside it, as core; its tests run with that core.
+      - uses: actions/checkout@v5
+        with:
+          repository: KnowBoss/nosedive-core
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Build core
+        working-directory: core
+        run: |
+          npm ci
+          npm run build
+      - name: Install
+        working-directory: moot
+        run: npm ci
+      - name: Typecheck
+        working-directory: moot
+        run: npm run typecheck
+      - name: Test
+        working-directory: moot
+        run: node ../core/dist/cli.js pass --test 01a1ff81-e4a4-7ee8-b083-5633bd4ba143
+        env:
+          NOSEDIVE_CLI: ${{ github.workspace }}/core/dist/cli.js
+          TMPDIR: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
