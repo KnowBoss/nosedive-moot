@@ -51,7 +51,8 @@ export function normalizePr(pr: unknown): string {
 		if (vs && (m = /^(?:\/defaultcollection)?\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)$/i.exec(path)))
 			return `https://dev.azure.com/${vs[1]}/${m[1]}/_git/${m[2]}/pullrequest/${Number(m[3])}`.toLowerCase();
 	}
-	throw invalid(`not a PR moot knows: ${text} (give <owner>/<repo>#<n>, or a GitHub or Azure DevOps PR link)`);
+	// The refused text isn't echoed: a link may carry a token in its query.
+	throw invalid("not a PR moot knows: give <owner>/<repo>#<n>, or a GitHub or Azure DevOps PR link");
 }
 
 /** A commit: its full 40-digit sha, lowercased. A short sha could name another commit, so it is refused. */
@@ -79,6 +80,37 @@ function refuseLinks(file: string): void {
 		if (isSymlink(p)) throw new MootError(`moot: ${p} is a symlink; moot reads and writes its records only through real files`, "refused");
 }
 
+const isText = (v: unknown) => typeof v === "string" && v.trim() !== "";
+
+/**
+ * What is wrong with a stored record's rounds, or null: each round numbered in order with a full head, each finding
+ * numbered in order with a sage, a known severity, a finding, and a known outcome if any. Outcomes the rules forbid are
+ * the verdict's to report (bad-outcome); a shape it can't read is refused, so a misspelled severity can't read as clean.
+ */
+function shapeError(rounds: unknown[]): string | null {
+	for (const [i, r] of rounds.entries()) {
+		const at = `round ${i + 1}`;
+		if (!r || typeof r !== "object") return `${at} is not a mapping`;
+		const round = r as Record<string, unknown>;
+		if (round.round !== i + 1) return `${at} is numbered ${JSON.stringify(round.round ?? null)}`;
+		if (typeof round.head !== "string" || !/^[0-9a-f]{40}$/.test(round.head)) return `${at} has no full head sha`;
+		if (typeof round.at !== "string") return `${at} has no time`;
+		if (round.moot !== undefined && !isText(round.moot)) return `${at} has a bad moot id`;
+		if (!Array.isArray(round.findings)) return `${at} has no findings list`;
+		for (const [j, f] of round.findings.entries()) {
+			const where = `${at} finding ${j + 1}`;
+			if (!f || typeof f !== "object") return `${where} is not a mapping`;
+			const finding = f as Record<string, unknown>;
+			if (finding.n !== j + 1) return `${where} is numbered ${JSON.stringify(finding.n ?? null)}`;
+			if (!isText(finding.sage) || !isText(finding.finding)) return `${where} has no sage or finding`;
+			if (!SEVERITIES.includes(finding.severity as Severity)) return `${where} has an unknown severity ${JSON.stringify(finding.severity ?? null)}`;
+			if (finding.outcome !== undefined && !OUTCOMES.includes(finding.outcome as Outcome)) return `${where} has an unknown outcome ${JSON.stringify(finding.outcome)}`;
+			if ((finding.issue !== undefined && !isText(finding.issue)) || (finding.why !== undefined && !isText(finding.why))) return `${where} has a bad issue or why`;
+		}
+	}
+	return null;
+}
+
 /** The PR's record: empty only when its file doesn't exist; any other read or parse failure names the file. */
 export function readRecord(pr: string): PrRecord {
 	const file = roundsFile(pr);
@@ -97,6 +129,8 @@ export function readRecord(pr: string): PrRecord {
 		throw new MootError(`moot: ${file} is not valid JSON (${(e as Error).message}). Fix or move it; moot won't start ${pr}'s rounds over.`, "corrupt");
 	}
 	if (!rec || typeof rec !== "object" || !Array.isArray(rec.rounds)) throw new MootError(`moot: ${file} is not a moot rounds record. Fix or move it.`, "corrupt");
+	const bad = shapeError(rec.rounds);
+	if (bad) throw new MootError(`moot: ${file} is not a valid moot rounds record: ${bad}. Fix or move it.`, "corrupt");
 	if (rec.pr !== pr) throw new MootError(`moot: ${file} holds ${String(rec.pr)}, not ${pr}`, "corrupt");
 	return rec;
 }
@@ -167,7 +201,8 @@ function issueLink(value: unknown, what: string): string {
 	} catch {}
 	if (url && (url.protocol === "https:" || url.protocol === "http:")) {
 		if (url.username || url.password) throw invalid(`${what}: the issue link carries credentials; give it without them`);
-		return text;
+		// Only the origin and path are kept: a query or fragment may carry a token, and an issue needs neither.
+		return `${url.origin}${url.pathname}`;
 	}
 	throw invalid(`${what} needs the follow-up issue's link (a URL or <owner>/<repo>#<n>)`);
 }
@@ -283,9 +318,12 @@ export function verdict(rec: PrRecord, head: string) {
 		});
 	} else if (latest.head !== head) {
 		gaps.push({ code: "stale-head", round: latest.round, message: `round ${latest.round} was clean on ${latest.head}, but the PR's head is ${head}`, fix: `re-moot ${head} (every sage, the whole PR diff) and record it: ${record}` });
-	} else if (latest.findings.some((f) => f.outcome === "fixed")) {
-		// A finding raised on this head can't already be fixed in it: the fix is on a head no round has judged yet.
-		gaps.push({ code: "unmooted-fixes", round: latest.round, message: `round ${latest.round}'s findings are marked fixed, but no round has judged a head with those fixes (${head} is the head they were raised on)`, fix: `push the fixes, then re-moot the new head (every sage, the whole PR diff) and record it: ${record}` });
+	} else {
+		// A finding raised on this head can't already be fixed in it: the fix is on a head no round has judged yet. Any
+		// round on this head counts, so a later round recorded on the same head can't hide one.
+		const raisedHere = rec.rounds.filter((r) => r.head === head && r.findings.some((f) => f.outcome === "fixed")).map((r) => r.round);
+		if (raisedHere.length)
+			gaps.push({ code: "unmooted-fixes", round: latest.round, message: `findings of round ${raisedHere.join(", ")} are marked fixed, but they were raised on ${head}, so no round has judged a head with those fixes`, fix: `push the fixes, then re-moot the new head (every sage, the whole PR diff) and record it: ${record}` });
 	}
 	for (const r of rec.rounds) {
 		for (const f of r.findings) {

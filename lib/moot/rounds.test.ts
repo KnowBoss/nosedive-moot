@@ -184,6 +184,52 @@ test("the verdict checks stored outcomes against the rules, so a record edited b
 		assert.match(v.gaps[2]!.message, /from round 2 on only blockers are fixed/);
 	}));
 
+test("a later round on the same head can't hide a finding marked fixed on that head", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "simplicity", severity: "nit", finding: "Rename tmp" }] });
+		recordRound({ pr: PR, head: SHA("a"), findings: [] });
+		settle({ pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }] });
+		const v = check(SHA("a"));
+		assert.equal(v.ready, false);
+		assert.deepEqual(codes(v), ["unmooted-fixes"]);
+		assert.match(v.gaps[0]!.message, /round 1/);
+		recordRound({ pr: PR, head: SHA("b"), findings: [] });
+		assert.equal(check(SHA("b")).ready, true);
+	}));
+
+test("a refused PR link isn't echoed, and an issue link keeps only its origin and path", () =>
+	withHome(() => {
+		assert.throws(
+			() => normalizePr("https://forge.example/pr?id=12&token=s3cr3t"),
+			(e: any) => e.code === "invalid" && !e.message.includes("s3cr3t") && !e.message.includes("forge.example"),
+		);
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue: "https://github.com/example/widgets/issues/40?token=s3cr3t#top", why: WHY }] });
+		assert.equal(readRecord(normalizePr(PR)).rounds[0]!.findings[0]!.issue, ISSUE);
+		assert.equal(readFileSync(roundsFile(normalizePr(PR)), "utf8").includes("s3cr3t"), false);
+	}));
+
+test("a stored record of the wrong shape is refused as corrupt, so a misspelled severity can't read as clean", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Leaks the token" }] });
+		const file = roundsFile(normalizePr(PR));
+		const good = readFileSync(file, "utf8");
+		const edits: [(rec: any) => void, RegExp][] = [
+			[(rec) => (rec.rounds[0].findings[0].severity = "Blocker"), /unknown severity "Blocker"/],
+			[(rec) => (rec.rounds[0].findings[0].outcome = "done"), /unknown outcome/],
+			[(rec) => delete rec.rounds[0].findings[0].sage, /no sage or finding/],
+			[(rec) => (rec.rounds[0].findings[0].n = 3), /numbered 3/],
+			[(rec) => (rec.rounds[0].round = 2), /round 1 is numbered 2/],
+			[(rec) => (rec.rounds[0].head = "abc1234"), /no full head sha/],
+			[(rec) => delete rec.rounds[0].findings, /no findings list/],
+		];
+		for (const [edit, why] of edits) {
+			const rec = JSON.parse(good);
+			edit(rec);
+			writeFileSync(file, JSON.stringify(rec));
+			assert.throws(() => check(SHA("a")), (e: any) => e.code === "corrupt" && why.test(e.message) && e.message.includes(file));
+		}
+	}));
+
 test("a PR link with credentials is refused without echoing them", () => {
 	assert.throws(
 		() => normalizePr("https://someone:s3cr3t-t0ken@github.com/example/widgets/pull/12"),
