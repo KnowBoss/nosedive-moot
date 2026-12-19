@@ -1,46 +1,52 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { normalizeHead, normalizePr, readRecord, recordRound, roundsFile, settle, verdict } from "./rounds.ts";
-import { dropHero, makeHero, SHA } from "./test-hero.ts";
+import { lockFile, normalizeHead, normalizePr, readRecord, recordRound, roundsDir, roundsFile, settle, verdict } from "./rounds.ts";
+import { SHA, withHome } from "./test-home.ts";
 
 const PR = "example/widgets#12";
 const ISSUE = "https://github.com/example/widgets/issues/40";
-const check = (hero: string, head: string) => verdict(readRecord(hero, normalizePr(PR)), head);
+const WHY = "Caching the whole index is its own feature";
+const check = (head: string) => verdict(readRecord(normalizePr(PR)), head);
 const codes = (v: ReturnType<typeof verdict>) => v.gaps.map((g) => g.code);
 
-function withHero(fn: (hero: string) => void) {
-	const hero = makeHero();
-	try {
-		fn(hero);
-	} finally {
-		dropHero(hero);
-	}
-}
-
-test("normalizePr spells a GitHub PR one way and keeps other links; normalizeHead takes 7 to 40 hex digits", () => {
+test("normalizePr spells GitHub and Azure DevOps PRs one way and refuses any other link; normalizeHead takes only full shas", () => {
 	assert.equal(normalizePr("Example/Widgets#12"), "example/widgets#12");
 	assert.equal(normalizePr("https://github.com/Example/Widgets/pull/12/"), "example/widgets#12");
-	assert.equal(normalizePr("https://dev.azure.com/org/proj/_git/repo/pullrequest/7?_a=files"), "https://dev.azure.com/org/proj/_git/repo/pullrequest/7");
-	assert.throws(() => normalizePr("widgets 12"), /not a PR/);
+	assert.equal(normalizePr("https://dev.azure.com/Org/Proj/_git/Repo/pullrequest/7?_a=files"), "https://dev.azure.com/org/proj/_git/repo/pullrequest/7");
+	assert.equal(normalizePr("https://org.visualstudio.com/DefaultCollection/Proj/_git/Repo/pullrequest/7"), "https://dev.azure.com/org/proj/_git/repo/pullrequest/7");
+	assert.throws(() => normalizePr("https://forge.example/p?id=12"), /not a PR moot knows/);
+	assert.throws(() => normalizePr("https://user:pw@github.com/example/widgets/pull/12"), /not a PR moot knows/);
+	assert.throws(() => normalizePr("http://github.com/example/widgets/pull/12"), /not a PR moot knows/);
+	assert.throws(() => normalizePr("widgets 12"), /not a PR moot knows/);
 	assert.throws(() => normalizePr(""), /give the PR/);
-	assert.equal(normalizeHead("ABCDEF1"), "abcdef1");
-	assert.throws(() => normalizeHead("abc"), /commit sha/);
+	assert.equal(normalizeHead(SHA("A")), SHA("a"));
+	assert.throws(() => normalizeHead("abcdef1"), /full commit sha/, "a short sha could name another commit");
 });
 
-test("no round yet: not ready, naming the command that records one", () =>
-	withHero((hero) => {
-		const v = check(hero, SHA("a"));
+test("no round yet: not ready, naming the command that records one, and nothing written", () =>
+	withHome(() => {
+		const v = check(SHA("a"));
 		assert.equal(v.ready, false);
 		assert.equal(v.latest, null);
 		assert.deepEqual(codes(v), ["no-rounds"]);
 		assert.match(v.gaps[0]!.fix, /moot:round/);
-		assert.equal(existsSync(roundsFile(hero, normalizePr(PR))), false, "a verdict writes nothing");
+		assert.equal(existsSync(roundsFile(normalizePr(PR))), false);
+	}));
+
+test("records live under the home's .nosedive/moots/rounds, one file per PR", () =>
+	withHome((home) => {
+		assert.equal(roundsDir(), join(home, ".nosedive", "moots", "rounds"));
+		recordRound({ pr: PR, head: SHA("a"), findings: [] });
+		recordRound({ pr: "example/widgets#13", head: SHA("a"), findings: [] });
+		assert.equal(readdirSync(roundsDir()).filter((f) => f.endsWith(".json")).length, 2);
+		assert.equal(readdirSync(roundsDir()).some((f) => f.endsWith(".tmp") || f.endsWith(".lock")), false, "no temp file or lock is left behind");
 	}));
 
 test("round 1 fixes its nits and should-fixes too; once all are settled, a clean round on the new head is ready", () =>
-	withHero((hero) => {
-		recordRound(hero, {
+	withHome(() => {
+		recordRound({
 			pr: PR,
 			head: SHA("a"),
 			findings: [
@@ -49,27 +55,26 @@ test("round 1 fixes its nits and should-fixes too; once all are settled, a clean
 				{ sage: "cost", severity: "should-fix", finding: "Caching the whole index widens this PR" },
 			],
 		});
-		let v = check(hero, SHA("a"));
+		let v = check(SHA("a"));
 		assert.equal(v.clean, true, "round 1 had no blockers");
 		assert.deepEqual(codes(v), ["unsettled", "unsettled", "unsettled"], "every round-1 finding needs an outcome");
 		assert.match(v.gaps[0]!.fix, /fix it in the PR/);
-		settle(hero, { pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }, { n: 2, outcome: "fixed" }, { n: 3, outcome: "follow-up", issue: ISSUE }] });
-		v = check(hero, SHA("b"));
+		assert.throws(() => settle({ pr: PR, round: 1, findings: [{ n: 3, outcome: "follow-up", issue: ISSUE }] }), /needs a why/, "a round-1 follow-up says why it widens scope");
+		settle({ pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }, { n: 2, outcome: "fixed" }, { n: 3, outcome: "follow-up", issue: ISSUE, why: WHY }] });
+		v = check(SHA("b"));
 		assert.deepEqual(codes(v), ["stale-head"], "the fixes moved the head: a new round is needed");
-		recordRound(hero, { pr: PR, head: SHA("b"), findings: [] });
-		v = check(hero, SHA("b"));
+		recordRound({ pr: PR, head: SHA("b"), findings: [] });
+		v = check(SHA("b"));
 		assert.equal(v.ready, true);
-		assert.deepEqual(
-			v.rounds[0]!.findings.map((f) => f.status),
-			["fixed-in-round-1", "fixed-in-round-1", "followed-up"],
-		);
+		assert.deepEqual(v.rounds[0]!.findings.map((f) => f.status), ["fixed-in-round-1", "fixed-in-round-1", "followed-up"]);
 		assert.equal(v.rounds[0]!.findings[2]!.issue, ISSUE);
+		assert.equal(v.rounds[0]!.findings[2]!.why, WHY);
 	}));
 
 test("from round 2 on, new nits and should-fixes are followed up, never fixed in the PR, and don't block", () =>
-	withHero((hero) => {
-		recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Deletes the wrong branch", outcome: "fixed" }] });
-		recordRound(hero, {
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Deletes the wrong branch", outcome: "fixed" }] });
+		recordRound({
 			pr: PR,
 			head: SHA("b"),
 			findings: [
@@ -77,75 +82,144 @@ test("from round 2 on, new nits and should-fixes are followed up, never fixed in
 				{ sage: "delivery", severity: "should-fix", finding: "No test for the empty list" },
 			],
 		});
-		let v = check(hero, SHA("b"));
+		let v = check(SHA("b"));
 		assert.equal(v.clean, true);
 		assert.deepEqual(codes(v), ["unsettled", "unsettled"]);
 		assert.match(v.gaps[0]!.fix, /follow-up issue/);
-		assert.throws(() => settle(hero, { pr: PR, round: 2, findings: [{ n: 1, outcome: "fixed" }] }), /from round 2 on only blockers are fixed/);
-		settle(hero, { pr: PR, round: 2, findings: [{ n: 1, outcome: "follow-up", issue: ISSUE }, { n: 2, outcome: "follow-up", issue: "example/widgets#41" }] });
-		v = check(hero, SHA("b"));
-		assert.equal(v.ready, true, "no new round: the head didn't move");
+		assert.throws(() => settle({ pr: PR, round: 2, findings: [{ n: 1, outcome: "fixed" }] }), /from round 2 on only blockers are fixed/);
+		settle({ pr: PR, round: 2, findings: [{ n: 1, outcome: "follow-up", issue: ISSUE }, { n: 2, outcome: "follow-up", issue: "example/widgets#41" }] });
+		v = check(SHA("b"));
+		assert.equal(v.ready, true, "no new round: the head didn't move, and a later follow-up needs no why");
 		assert.deepEqual(v.rounds.map((r) => r.findings.map((f) => f.status)), [["fixed-in-round-1"], ["followed-up", "followed-up"]]);
 	}));
 
 test("a blocker fixed in a later round, then a clean full round on the fixed head: ready", () =>
-	withHero((hero) => {
-		recordRound(hero, { pr: PR, head: SHA("a"), findings: [] });
-		recordRound(hero, { pr: PR, head: SHA("b"), moot: "01a30000-0000-7000-8000-0000000000aa", findings: [{ sage: "architecture", severity: "blocker", finding: "The lock is never released on error" }] });
-		let v = check(hero, SHA("b"));
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [] });
+		recordRound({ pr: PR, head: SHA("b"), moot: "01a30000-0000-7000-8000-0000000000aa", findings: [{ sage: "architecture", severity: "blocker", finding: "The lock is never released on error" }] });
+		let v = check(SHA("b"));
 		assert.equal(v.clean, false);
 		assert.deepEqual(codes(v), ["blockers"], "the blockers gap covers the open blocker");
-		assert.match(v.gaps[0]!.fix, /re-moot the new head/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("b"), findings: [] }), /had blockers on/, "a re-moot of the same head after blockers is refused");
-		recordRound(hero, { pr: PR, head: SHA("c"), findings: [] });
-		v = check(hero, SHA("c"));
-		assert.deepEqual(codes(v), ["unsettled"], "the round-2 blocker must be marked fixed");
-		assert.match(v.gaps[0]!.fix, /outcome fixed/);
-		settle(hero, { pr: PR, round: 2, findings: [{ n: 1, outcome: "fixed" }] });
-		v = check(hero, SHA("c"));
+		assert.match(v.gaps[0]!.message, /1 not yet marked fixed/);
+		assert.match(v.gaps[0]!.fix, /^fix each in the PR/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("b"), findings: [] }), /had blockers on/, "a re-moot of the same head after blockers is refused");
+		settle({ pr: PR, round: 2, findings: [{ n: 1, outcome: "fixed" }] });
+		v = check(SHA("b"));
+		assert.match(v.gaps[0]!.message, /all marked fixed/);
+		assert.match(v.gaps[0]!.fix, /^push the fixes, then re-moot/, "every blocker is marked fixed: only the push and re-moot remain");
+		v = check(SHA("c"));
+		assert.match(v.gaps[0]!.fix, new RegExp(`^re-moot ${SHA("c")}`), "pushed: only the re-moot remains");
+		recordRound({ pr: PR, head: SHA("c"), findings: [] });
+		v = check(SHA("c"));
 		assert.equal(v.ready, true);
 		assert.equal(v.rounds[1]!.moot, "01a30000-0000-7000-8000-0000000000aa");
 		assert.equal(v.rounds[1]!.findings[0]!.status, "fixed-as-blocker");
 	}));
 
+test("an unsettled blocker from an earlier round, round 1 included, is told to be marked fixed, never followed up", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Leaks the token" }] });
+		recordRound({ pr: PR, head: SHA("b"), findings: [] });
+		const v = check(SHA("b"));
+		assert.deepEqual(codes(v), ["unsettled"]);
+		assert.match(v.gaps[0]!.fix, /never followed up/);
+		assert.doesNotMatch(v.gaps[0]!.fix, /file an issue/);
+	}));
+
 test("a push after a clean round: not ready until a round runs on the new head", () =>
-	withHero((hero) => {
-		recordRound(hero, { pr: PR, head: SHA("a"), findings: [] });
-		assert.equal(check(hero, SHA("a")).ready, true);
-		assert.equal(check(hero, "aaaaaaa").ready, true, "a short sha names the same head");
-		const v = check(hero, SHA("d"));
-		assert.equal(v.ready, false);
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [] });
+		assert.equal(check(SHA("a")).ready, true);
+		const v = check(`${"a".repeat(39)}b`);
+		assert.equal(v.ready, false, "a head sharing a long prefix is another commit");
 		assert.equal(v.clean, true);
 		assert.equal(v.onHead, false);
 		assert.deepEqual(codes(v), ["stale-head"]);
 	}));
 
-test("refusals write nothing: a follow-up with no link, a followed-up blocker, a later nit fixed, a wrong round number, unknown fields", () =>
-	withHero((hero) => {
-		const file = roundsFile(hero, normalizePr(PR));
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x", outcome: "follow-up" }] }), /needs the follow-up issue's link/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "x", outcome: "follow-up", issue: ISSUE }] }), /never followed up/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "major", finding: "x" }] }), /severity must be/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x\ny" }] }), /one line/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), round: 2, findings: [] }), /the next is 1/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a"), findings: [], extra: 1 }), /unknown field extra/);
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("a") }), /findings must be a list/);
+test("settle refuses a missing or null outcome, so a follow-up never loses its link; a record with one shows a no-link gap", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue: ISSUE, why: WHY }] });
+		assert.throws(() => settle({ pr: PR, round: 1, findings: [{ n: 1, outcome: null }] }), /give an outcome/);
+		assert.throws(() => settle({ pr: PR, round: 1, findings: [{ n: 1 }] }), /give an outcome/);
+		assert.equal(readRecord(normalizePr(PR)).rounds[0]!.findings[0]!.issue, ISSUE);
+		// A record edited by hand (or by an older moot) with a follow-up and no link.
+		const file = roundsFile(normalizePr(PR));
+		const rec = JSON.parse(readFileSync(file, "utf8"));
+		delete rec.rounds[0].findings[0].issue;
+		writeFileSync(file, JSON.stringify(rec));
+		const v = check(SHA("a"));
+		assert.equal(v.ready, false);
+		assert.deepEqual(codes(v), ["no-link"]);
+	}));
+
+test("refusals write nothing: a follow-up with no link or with credentials, a followed-up blocker, a later nit fixed, a wrong round number, unknown fields", () =>
+	withHome(() => {
+		const file = roundsFile(normalizePr(PR));
+		const nit = (extra: Record<string, unknown>) => ({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x", ...extra }] });
+		assert.throws(() => recordRound(nit({ outcome: "follow-up", why: WHY })), /needs the follow-up issue's link/);
+		assert.throws(() => recordRound(nit({ outcome: "follow-up", why: WHY, issue: "https://user:secret@github.com/example/widgets/issues/1" })), /carries credentials/);
+		assert.throws(() => recordRound(nit({ outcome: "fixed", issue: ISSUE })), /goes with outcome follow-up/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "x", outcome: "follow-up", issue: ISSUE, why: WHY }] }), /never followed up/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "major", finding: "x" }] }), /severity must be/);
+		assert.throws(() => recordRound(nit({ finding: "x\ny" })), /one line/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("a"), round: 2, findings: [] }), /the next is 1/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("a"), findings: [], extra: 1 }), /unknown field extra/);
+		assert.throws(() => recordRound({ pr: PR, head: SHA("a") }), /findings must be a list/);
 		assert.equal(existsSync(file), false);
-		const { round } = recordRound(hero, { pr: PR, head: SHA("a"), round: 1, findings: [{ sage: "risk", severity: "nit", finding: "x", outcome: "fixed" }] }, new Date(0));
+		const { round } = recordRound({ pr: PR, head: SHA("a"), round: 1, findings: [{ sage: "risk", severity: "nit", finding: "x", outcome: "fixed" }] }, new Date(0));
 		assert.deepEqual(round, { round: 1, head: SHA("a"), at: "1970-01-01T00:00:00.000Z", findings: [{ n: 1, sage: "risk", severity: "nit", finding: "x", outcome: "fixed" }] });
 	}));
 
 test("a later round refuses a fixed nit at record time too, and settle refuses all of a batch when one fails", () =>
-	withHero((hero) => {
-		recordRound(hero, { pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x" }, { sage: "cost", severity: "should-fix", finding: "y" }] });
-		assert.throws(() => recordRound(hero, { pr: PR, head: SHA("b"), findings: [{ sage: "risk", severity: "nit", finding: "z", outcome: "fixed" }] }), /only blockers are fixed/);
-		assert.throws(() => settle(hero, { pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }, { n: 2, outcome: "follow-up" }] }), /link/);
-		assert.equal(readRecord(hero, normalizePr(PR)).rounds[0]!.findings[0]!.outcome, undefined, "the first settle wasn't written");
-		assert.throws(() => settle(hero, { pr: PR, round: 3, findings: [{ n: 1, outcome: "fixed" }] }), /has no round 3/);
-		assert.throws(() => settle(hero, { pr: PR, round: 1, findings: [{ n: 9, outcome: "fixed" }] }), /has no finding 9/);
-		assert.throws(() => settle(hero, { pr: "example/other#1", round: 1, findings: [{ n: 1, outcome: "fixed" }] }), /no round is recorded/);
-		const { round } = settle(hero, { pr: PR, round: 1, findings: [{ n: 2, outcome: "follow-up", issue: ISSUE }] });
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x" }, { sage: "cost", severity: "should-fix", finding: "y" }] });
+		assert.throws(() => recordRound({ pr: PR, head: SHA("b"), findings: [{ sage: "risk", severity: "nit", finding: "z", outcome: "fixed" }] }), /only blockers are fixed/);
+		assert.throws(() => settle({ pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }, { n: 2, outcome: "follow-up" }] }), /link/);
+		assert.equal(readRecord(normalizePr(PR)).rounds[0]!.findings[0]!.outcome, undefined, "the first settle wasn't written");
+		assert.throws(() => settle({ pr: PR, round: 3, findings: [{ n: 1, outcome: "fixed" }] }), /has no round 3/);
+		assert.throws(() => settle({ pr: PR, round: 1, findings: [{ n: 9, outcome: "fixed" }] }), /has no finding 9/);
+		assert.throws(() => settle({ pr: "example/other#1", round: 1, findings: [{ n: 1, outcome: "fixed" }] }), /no round is recorded/);
+		const { round } = settle({ pr: PR, round: 1, findings: [{ n: 2, outcome: "follow-up", issue: ISSUE, why: WHY }] });
 		assert.equal(round.findings[1]!.issue, ISSUE);
-		settle(hero, { pr: PR, round: 1, findings: [{ n: 2, outcome: "fixed" }] });
-		assert.equal(readRecord(hero, normalizePr(PR)).rounds[0]!.findings[1]!.issue, undefined, "a changed outcome drops the old link");
+		settle({ pr: PR, round: 1, findings: [{ n: 2, outcome: "fixed" }] });
+		const f = readRecord(normalizePr(PR)).rounds[0]!.findings[1]!;
+		assert.equal(f.issue, undefined, "a changed outcome drops the old link");
+		assert.equal(f.why, undefined);
+	}));
+
+test("an unreadable or corrupt record is never read as empty, so its rounds are never overwritten", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "x" }] });
+		const file = roundsFile(normalizePr(PR));
+		const before = readFileSync(file, "utf8");
+		writeFileSync(file, "{ not json");
+		assert.throws(() => readRecord(normalizePr(PR)), (e: any) => e.code === "corrupt" && e.message.includes(file));
+		assert.throws(() => recordRound({ pr: PR, head: SHA("b"), findings: [] }), (e: any) => e.code === "corrupt");
+		assert.equal(readFileSync(file, "utf8"), "{ not json");
+		writeFileSync(file, before);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(file, 0o000);
+			try {
+				assert.throws(() => recordRound({ pr: PR, head: SHA("b"), findings: [] }), (e: any) => e.code === "unreadable" && e.message.includes(file));
+			} finally {
+				chmodSync(file, 0o600);
+			}
+			assert.equal(readFileSync(file, "utf8"), before);
+		}
+	}));
+
+test("a held lock makes a writer wait and then fail busy, writing nothing; a symlinked record is refused", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [] });
+		writeFileSync(lockFile(normalizePr(PR)), "");
+		const start = Date.now();
+		assert.throws(() => recordRound({ pr: PR, head: SHA("b"), findings: [] }), (e: any) => e.code === "busy" && e.message.includes(".lock"));
+		assert.ok(Date.now() - start >= 4000, "it waited for the lock first");
+		assert.equal(readRecord(normalizePr(PR)).rounds.length, 1);
+		const other = normalizePr("example/widgets#99");
+		mkdirSync(roundsDir(), { recursive: true });
+		symlinkSync(roundsFile(normalizePr(PR)), roundsFile(other));
+		assert.throws(() => readRecord(other), (e: any) => e.code === "refused");
+		assert.throws(() => recordRound({ pr: other, head: SHA("a"), findings: [] }), (e: any) => e.code === "refused");
 	}));

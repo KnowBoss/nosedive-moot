@@ -1,7 +1,7 @@
 import type { Args, Ctx } from "nosedive-core";
 import { cli } from "../lib/moot/errors.ts";
-import { heroDir, readSource } from "../lib/moot/hero.ts";
 import { settle, statusOf } from "../lib/moot/rounds.ts";
+import { readSource } from "../lib/moot/source.ts";
 
 /**
  * Sets the outcome of findings in a PR's recorded moot round: fixed, or followed up with the issue's link, as one line of JSON
@@ -14,8 +14,7 @@ import { settle, statusOf } from "../lib/moot/rounds.ts";
  */
 export async function ief74b3b003e95bceb48898f3707bbc46(args: Args, ctx: Ctx): Promise<void> {
 	return cli(async () => {
-		const hero = heroDir(ctx.cwd);
-		const { record, round } = settle(hero, await readSource(args.source, ctx));
+		const { record, round } = settle(await readSource(args.source, ctx));
 		return { pr: record.pr, round: round.round, findings: round.findings.map((f) => ({ ...f, status: statusOf(f, round.round) })) };
 	}, ctx);
 }

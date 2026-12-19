@@ -20,10 +20,18 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          set -euo pipefail
+          # Fail closed: a range git can't list is an error, never "nothing to check".
+          commits=$(git rev-list "$BASE..$HEAD")
+          if [ -z "$commits" ]; then
+            echo "::error::no commits between $BASE and $HEAD"
+            exit 1
+          fi
           bad=0
-          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+          for c in $commits; do
             email=$(git show -s --format=%ae "$c")
-            if ! git show -s --format=%B "$c" | grep -i "^Signed-off-by:" | grep -qiF "<$email>"; then
+            # Only real trailers count, not a line in the message's prose; merge commits are checked too.
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$c" | grep -qiF "<$email>"; then
               echo "::error::$(git show -s --format='%h %s' "$c"): no Signed-off-by: for its author <$email>"
               bad=1
             fi
