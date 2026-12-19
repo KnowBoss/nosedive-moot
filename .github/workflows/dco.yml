@@ -1,0 +1,47 @@
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: dco
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Every commit is signed off by its author
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Fail closed: a range git can't list is an error, never "nothing to check".
+          commits=$(git rev-list "$BASE..$HEAD")
+          if [ -z "$commits" ]; then
+            echo "::error::no commits between $BASE and $HEAD"
+            exit 1
+          fi
+          bad=0
+          for c in $commits; do
+            email=$(git show -s --format=%ae "$c")
+            # Only real trailers count, not a line in the message's prose; merge commits are checked too. Each sign-off
+            # must be exactly `Name <email>`, and one of them must name the author's email, the whole address.
+            signers=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$c" | sed -n 's/^[^<>]*<\([^<>]*\)>[[:space:]]*$/\1/p')
+            # Fail closed: an empty author email or no well-formed sign-off never matches (two empty strings aren't a match).
+            if [ -z "$email" ] || [ -z "$signers" ] || ! printf '%s\n' "$signers" | grep -qixF -- "$email"; then
+              echo "::error::$(git show -s --format='%h %s' "$c"): no Signed-off-by: for its author <$email>"
+              bad=1
+            fi
+          done
+          if [ "$bad" = 1 ]; then
+            echo "Sign off every commit (git commit -s); fix existing ones with: git rebase --signoff $BASE && git push --force-with-lease"
+            echo "See https://developercertificate.org"
+            exit 1
+          fi
+          echo "Every commit is signed off."

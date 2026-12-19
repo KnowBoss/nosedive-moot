@@ -1,0 +1,19 @@
+{
+	"name": "nosedive-moot",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Moot: a nosedive hero's council of sages, and the record of a PR's moot rounds with the verdict that says whether its current head had a blocker-free round.",
+	"type": "module",
+	"scripts": {
+		"core-types": "test -d ../nosedive-core || (git clone -q https://github.com/KnowBoss/nosedive-core.git ../nosedive-core && cd ../nosedive-core && git checkout -q f6a52fcc2ffabf82318a5316c8bdccfcbaf218e9 && npm ci --no-audit --no-fund && npm run build)",
+		"typecheck": "tsc",
+		"test": "node --test src/*.test.ts lib/moot/*.test.ts"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"typescript": "^5.9.0"
+	},
+	"dependencies": {
+		"yaml": "2.9.1"
+	}
+}
