@@ -29,6 +29,21 @@ const invalid = (message: string) => new MootError(`moot: ${message}`, "invalid"
  * `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>` for Azure DevOps (its `visualstudio.com` link too).
  * Every other link is refused, so two PRs never share one record.
  */
+/**
+ * One Azure DevOps path segment in a single spelling: percent-decoded and lowercased, as Azure DevOps names are
+ * case-insensitive, so `Repo` and `%52epo` are one repo. A segment that decodes to a separator is refused.
+ */
+function segment(raw: string): string {
+	let text: string;
+	try {
+		text = decodeURIComponent(raw);
+	} catch {
+		throw invalid("not a PR moot knows: a path segment of the link is badly encoded");
+	}
+	if (text === "" || /[/?#\\]/.test(text)) throw invalid("not a PR moot knows: a path segment of the link decodes to a separator");
+	return text.toLowerCase();
+}
+
 export function normalizePr(pr: unknown): string {
 	if (typeof pr !== "string" || pr.trim() === "") throw invalid("give the PR as <owner>/<repo>#<n> or its GitHub or Azure DevOps link");
 	const text = pr.trim();
@@ -46,10 +61,10 @@ export function normalizePr(pr: unknown): string {
 		let m: RegExpExecArray | null;
 		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/.exec(path))) return `${m[1]}/${m[2]}#${Number(m[3])}`.toLowerCase();
 		if (host === "dev.azure.com" && (m = /^\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)$/.exec(path)))
-			return `https://dev.azure.com/${m[1]}/${m[2]}/_git/${m[3]}/pullrequest/${Number(m[4])}`.toLowerCase();
+			return `https://dev.azure.com/${segment(m[1]!)}/${segment(m[2]!)}/_git/${segment(m[3]!)}/pullrequest/${Number(m[4])}`;
 		const vs = /^([^.]+)\.visualstudio\.com$/.exec(host);
 		if (vs && (m = /^(?:\/defaultcollection)?\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)$/i.exec(path)))
-			return `https://dev.azure.com/${vs[1]}/${m[1]}/_git/${m[2]}/pullrequest/${Number(m[3])}`.toLowerCase();
+			return `https://dev.azure.com/${segment(vs[1]!)}/${segment(m[1]!)}/_git/${segment(m[2]!)}/pullrequest/${Number(m[3])}`;
 	}
 	// The refused text isn't echoed: a link may carry a token in its query.
 	throw invalid("not a PR moot knows: give <owner>/<repo>#<n>, or a GitHub or Azure DevOps PR link");
@@ -192,6 +207,14 @@ function line(value: unknown, what: string): string {
 	return value.trim();
 }
 
+const ISSUE_FORMS = "<owner>/<repo>#<n>, a GitHub issue or PR link, or an Azure DevOps work item link";
+
+/**
+ * A follow-up's issue, as one of the forms that name an issue by its id and can carry no token: `<owner>/<repo>#<n>`,
+ * `https://github.com/<owner>/<repo>/issues/<n>` (or `/pull/<n>`), or
+ * `https://dev.azure.com/<org>/<project>/_workitems/edit/<n>`. Anything else is refused, never trimmed to fit, and the
+ * refused text is not echoed.
+ */
 function issueLink(value: unknown, what: string): string {
 	const text = typeof value === "string" ? value.trim() : "";
 	if (/^[\w.-]+\/[\w.-]+#\d+$/.test(text)) return text;
@@ -199,12 +222,23 @@ function issueLink(value: unknown, what: string): string {
 	try {
 		url = new URL(text);
 	} catch {}
-	if (url && (url.protocol === "https:" || url.protocol === "http:")) {
-		if (url.username || url.password) throw invalid(`${what}: the issue link carries credentials; give it without them`);
-		// Only the origin and path are kept: a query or fragment may carry a token, and an issue needs neither.
-		return `${url.origin}${url.pathname}`;
+	if (url && (url.username || url.password)) throw invalid(`${what}: the issue link carries credentials; give it without them, as ${ISSUE_FORMS}`);
+	if (url && url.protocol === "https:" && !url.port && !url.search && !url.hash) {
+		const host = url.hostname.toLowerCase();
+		const path = url.pathname.replace(/\/+$/, "");
+		if (host === "github.com" && /^\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+$/.test(path)) return `https://github.com${path}`;
+		if (host === "dev.azure.com" && /^\/[^/]+\/[^/]+\/_workitems\/edit\/\d+$/.test(path)) return `https://dev.azure.com${path}`;
 	}
-	throw invalid(`${what} needs the follow-up issue's link (a URL or <owner>/<repo>#<n>)`);
+	throw invalid(`${what} needs the follow-up issue as ${ISSUE_FORMS}`);
+}
+
+/** Whether a stored issue is one of the forms `issueLink` takes, so a record edited by hand can't count a page as a follow-up. */
+function isIssueRef(issue: string | undefined): boolean {
+	try {
+		return issue !== undefined && issueLink(issue, "issue") === issue;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -335,8 +369,8 @@ export function verdict(rec: PrRecord, head: string) {
 			}
 			if (f.outcome === "follow-up") {
 				if (f.severity === "blocker") gaps.push({ code: "bad-outcome", round: r.round, finding: f.n, message: `${where} is followed up, but a blocker is fixed in the PR: ${f.finding}`, fix: `fix it in the PR and mark it (outcome fixed): ${settleCmd}` });
-				else if (!f.issue || (r.round === 1 && !f.why))
-					gaps.push({ code: "no-link", round: r.round, finding: f.n, message: `${where} is followed up with no issue link${r.round === 1 ? " or no why" : ""}: ${f.finding}`, fix: `give its issue (outcome follow-up, with its link${r.round === 1 ? " and why: how its fix would widen the PR's scope" : ""}): ${settleCmd}` });
+				else if (!isIssueRef(f.issue) || (r.round === 1 && !f.why))
+					gaps.push({ code: "no-link", round: r.round, finding: f.n, message: `${where} is followed up with no valid issue link${r.round === 1 ? " or no why" : ""}: ${f.finding}`, fix: `give its issue (outcome follow-up, with its link as ${ISSUE_FORMS}${r.round === 1 ? " and why: how its fix would widen the PR's scope" : ""}): ${settleCmd}` });
 				continue;
 			}
 			if (r === latest && f.severity === "blocker") continue; // the blockers gap covers it

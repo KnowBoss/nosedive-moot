@@ -197,15 +197,44 @@ test("a later round on the same head can't hide a finding marked fixed on that h
 		assert.equal(check(SHA("b")).ready, true);
 	}));
 
-test("a refused PR link isn't echoed, and an issue link keeps only its origin and path", () =>
+test("a refused PR link isn't echoed; an issue is taken only in a form that names it by id and carries no token", () =>
 	withHome(() => {
 		assert.throws(
 			() => normalizePr("https://forge.example/pr?id=12&token=s3cr3t"),
 			(e: any) => e.code === "invalid" && !e.message.includes("s3cr3t") && !e.message.includes("forge.example"),
 		);
-		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue: "https://github.com/example/widgets/issues/40?token=s3cr3t#top", why: WHY }] });
-		assert.equal(readRecord(normalizePr(PR)).rounds[0]!.findings[0]!.issue, ISSUE);
-		assert.equal(readFileSync(roundsFile(normalizePr(PR)), "utf8").includes("s3cr3t"), false);
+		const nit = (issue: string) => ({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue, why: WHY }] });
+		for (const bad of [
+			"https://github.com/example/widgets/issues/40?token=s3cr3t#top",
+			"https://bugs.example/show_bug.cgi?id=42",
+			"https://bugs.example/",
+			"http://github.com/example/widgets/issues/40",
+			"https://github.com/example/widgets",
+		]) {
+			assert.throws(() => recordRound(nit(bad)), (e: any) => e.code === "invalid" && /needs the follow-up issue as/.test(e.message) && !e.message.includes("s3cr3t") && !e.message.includes("bugs.example"), bad);
+		}
+		assert.equal(existsSync(roundsFile(normalizePr(PR))), false);
+		for (const good of ["example/widgets#40", ISSUE, "https://github.com/example/widgets/pull/41", "https://dev.azure.com/org/proj/_workitems/edit/7"]) {
+			assert.doesNotThrow(() => recordRound({ ...nit(good), head: SHA(String(good.length % 10)) }), good);
+		}
+	}));
+
+test("one Azure DevOps PR has one record however its link is spelled", () => {
+	const one = normalizePr("https://dev.azure.com/Org/My%20Proj/_git/Repo/pullrequest/7");
+	assert.equal(normalizePr("https://dev.azure.com/org/my%20proj/_git/%52epo/pullrequest/7"), one);
+	assert.equal(normalizePr("https://org.visualstudio.com/My%20Proj/_git/repo/pullrequest/7"), one);
+	assert.throws(() => normalizePr("https://dev.azure.com/org/proj/_git/a%2Fb/pullrequest/7"), /decodes to a separator/);
+	assert.throws(() => normalizePr("https://dev.azure.com/org/proj/_git/%E0%A4%A/pullrequest/7"), /badly encoded/);
+});
+
+test("a stored follow-up whose issue isn't an issue reference reads as no link", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue: ISSUE, why: WHY }] });
+		const file = roundsFile(normalizePr(PR));
+		const rec = JSON.parse(readFileSync(file, "utf8"));
+		rec.rounds[0].findings[0].issue = "https://bugs.example/";
+		writeFileSync(file, JSON.stringify(rec));
+		assert.deepEqual(codes(check(SHA("a"))), ["no-link"]);
 	}));
 
 test("a stored record of the wrong shape is refused as corrupt, so a misspelled severity can't read as clean", () =>
@@ -241,7 +270,7 @@ test("refusals write nothing: a follow-up with no link or with credentials, a fo
 	withHome(() => {
 		const file = roundsFile(normalizePr(PR));
 		const nit = (extra: Record<string, unknown>) => ({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "nit", finding: "x", ...extra }] });
-		assert.throws(() => recordRound(nit({ outcome: "follow-up", why: WHY })), /needs the follow-up issue's link/);
+		assert.throws(() => recordRound(nit({ outcome: "follow-up", why: WHY })), /needs the follow-up issue as/);
 		assert.throws(() => recordRound(nit({ outcome: "follow-up", why: WHY, issue: "https://user:secret@github.com/example/widgets/issues/1" })), /carries credentials/);
 		assert.throws(() => recordRound(nit({ outcome: "fixed", issue: ISSUE })), /goes with outcome follow-up/);
 		assert.throws(() => recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "x", outcome: "follow-up", issue: ISSUE, why: WHY }] }), /never followed up/);
