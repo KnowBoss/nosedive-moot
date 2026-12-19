@@ -17,7 +17,7 @@ test("normalizePr spells GitHub and Azure DevOps PRs one way and refuses any oth
 	assert.equal(normalizePr("https://dev.azure.com/Org/Proj/_git/Repo/pullrequest/7?_a=files"), "https://dev.azure.com/org/proj/_git/repo/pullrequest/7");
 	assert.equal(normalizePr("https://org.visualstudio.com/DefaultCollection/Proj/_git/Repo/pullrequest/7"), "https://dev.azure.com/org/proj/_git/repo/pullrequest/7");
 	assert.throws(() => normalizePr("https://forge.example/p?id=12"), /not a PR moot knows/);
-	assert.throws(() => normalizePr("https://user:pw@github.com/example/widgets/pull/12"), /not a PR moot knows/);
+	assert.throws(() => normalizePr("https://user:pw@github.com/example/widgets/pull/12"), /carries credentials/);
 	assert.throws(() => normalizePr("http://github.com/example/widgets/pull/12"), /not a PR moot knows/);
 	assert.throws(() => normalizePr("widgets 12"), /not a PR moot knows/);
 	assert.throws(() => normalizePr(""), /give the PR/);
@@ -151,7 +151,45 @@ test("settle refuses a missing or null outcome, so a follow-up never loses its l
 		const v = check(SHA("a"));
 		assert.equal(v.ready, false);
 		assert.deepEqual(codes(v), ["no-link"]);
+		assert.match(v.gaps[0]!.fix, /and why/, "a round-1 follow-up's advice asks for the why settle needs");
 	}));
+
+test("findings marked fixed on the latest round's own head: not ready until a round judges a head with the fixes", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "simplicity", severity: "nit", finding: "Rename tmp" }] });
+		settle({ pr: PR, round: 1, findings: [{ n: 1, outcome: "fixed" }] });
+		const v = check(SHA("a"));
+		assert.equal(v.ready, false);
+		assert.deepEqual(codes(v), ["unmooted-fixes"]);
+		assert.match(v.gaps[0]!.fix, /push the fixes, then re-moot/);
+		assert.deepEqual(codes(check(SHA("b"))), ["stale-head"]);
+		recordRound({ pr: PR, head: SHA("b"), findings: [] });
+		assert.equal(check(SHA("b")).ready, true);
+	}));
+
+test("the verdict checks stored outcomes against the rules, so a record edited by hand can't read as ready", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Leaks the token", outcome: "fixed" }] });
+		recordRound({ pr: PR, head: SHA("b"), findings: [{ sage: "cost", severity: "nit", finding: "Typo", outcome: "follow-up", issue: ISSUE }] });
+		assert.equal(check(SHA("b")).ready, true);
+		const file = roundsFile(normalizePr(PR));
+		const rec = JSON.parse(readFileSync(file, "utf8"));
+		rec.rounds[1].findings[0] = { ...rec.rounds[1].findings[0], outcome: "fixed", issue: undefined };
+		rec.rounds[0].findings[0] = { ...rec.rounds[0].findings[0], outcome: "follow-up", issue: ISSUE, why: WHY };
+		writeFileSync(file, JSON.stringify(rec));
+		const v = check(SHA("b"));
+		assert.equal(v.ready, false);
+		assert.deepEqual(codes(v), ["unmooted-fixes", "bad-outcome", "bad-outcome"], "the forged fix also asks for a round on its head");
+		assert.match(v.gaps[1]!.message, /a blocker is fixed in the PR/);
+		assert.match(v.gaps[2]!.message, /from round 2 on only blockers are fixed/);
+	}));
+
+test("a PR link with credentials is refused without echoing them", () => {
+	assert.throws(
+		() => normalizePr("https://someone:s3cr3t-t0ken@github.com/example/widgets/pull/12"),
+		(e: any) => e.code === "invalid" && /carries credentials/.test(e.message) && !e.message.includes("s3cr3t") && !e.message.includes("someone"),
+	);
+});
 
 test("refusals write nothing: a follow-up with no link or with credentials, a followed-up blocker, a later nit fixed, a wrong round number, unknown fields", () =>
 	withHome(() => {

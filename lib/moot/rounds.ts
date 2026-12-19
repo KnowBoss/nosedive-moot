@@ -20,7 +20,7 @@ export type PrRecord = { pr: string; rounds: Round[] };
 
 /** What a finding came to: fixed in round 1, fixed as a blocker in a later round, followed up, or still open. */
 export type Status = "fixed-in-round-1" | "fixed-as-blocker" | "followed-up" | "open";
-export type Gap = { code: "no-rounds" | "blockers" | "stale-head" | "unsettled" | "no-link"; message: string; fix: string; round?: number; finding?: number };
+export type Gap = { code: "no-rounds" | "blockers" | "stale-head" | "unmooted-fixes" | "unsettled" | "no-link" | "bad-outcome"; message: string; fix: string; round?: number; finding?: number };
 
 const invalid = (message: string) => new MootError(`moot: ${message}`, "invalid");
 
@@ -38,7 +38,9 @@ export function normalizePr(pr: unknown): string {
 	try {
 		url = new URL(text);
 	} catch {}
-	if (url && url.protocol === "https:" && !url.username && !url.password) {
+	// Never echo a link that carries credentials: the error goes to logs and agents.
+	if (url && (url.username || url.password)) throw invalid("the PR link carries credentials; give it without them (or as <owner>/<repo>#<n>)");
+	if (url && url.protocol === "https:") {
 		const host = url.hostname.toLowerCase();
 		const path = url.pathname.replace(/\/+$/, "");
 		let m: RegExpExecArray | null;
@@ -281,12 +283,22 @@ export function verdict(rec: PrRecord, head: string) {
 		});
 	} else if (latest.head !== head) {
 		gaps.push({ code: "stale-head", round: latest.round, message: `round ${latest.round} was clean on ${latest.head}, but the PR's head is ${head}`, fix: `re-moot ${head} (every sage, the whole PR diff) and record it: ${record}` });
+	} else if (latest.findings.some((f) => f.outcome === "fixed")) {
+		// A finding raised on this head can't already be fixed in it: the fix is on a head no round has judged yet.
+		gaps.push({ code: "unmooted-fixes", round: latest.round, message: `round ${latest.round}'s findings are marked fixed, but no round has judged a head with those fixes (${head} is the head they were raised on)`, fix: `push the fixes, then re-moot the new head (every sage, the whole PR diff) and record it: ${record}` });
 	}
 	for (const r of rec.rounds) {
 		for (const f of r.findings) {
-			if (f.outcome === "fixed") continue;
+			const where = `round ${r.round} ${f.severity} ${f.n} (${f.sage})`;
+			// The record is checked against the rules here too, not only when written: a record edited by hand can't read as ready.
+			if (f.outcome === "fixed") {
+				if (r.round > 1 && f.severity !== "blocker") gaps.push({ code: "bad-outcome", round: r.round, finding: f.n, message: `${where} is marked fixed, but from round 2 on only blockers are fixed in the PR: ${f.finding}`, fix: `follow it up instead (outcome follow-up, with its link): ${settleCmd}` });
+				continue;
+			}
 			if (f.outcome === "follow-up") {
-				if (!f.issue) gaps.push({ code: "no-link", round: r.round, finding: f.n, message: `round ${r.round} ${f.severity} ${f.n} (${f.sage}) is followed up with no issue link: ${f.finding}`, fix: `give its issue (outcome follow-up, with its link): ${settleCmd}` });
+				if (f.severity === "blocker") gaps.push({ code: "bad-outcome", round: r.round, finding: f.n, message: `${where} is followed up, but a blocker is fixed in the PR: ${f.finding}`, fix: `fix it in the PR and mark it (outcome fixed): ${settleCmd}` });
+				else if (!f.issue || (r.round === 1 && !f.why))
+					gaps.push({ code: "no-link", round: r.round, finding: f.n, message: `${where} is followed up with no issue link${r.round === 1 ? " or no why" : ""}: ${f.finding}`, fix: `give its issue (outcome follow-up, with its link${r.round === 1 ? " and why: how its fix would widen the PR's scope" : ""}): ${settleCmd}` });
 				continue;
 			}
 			if (r === latest && f.severity === "blocker") continue; // the blockers gap covers it
