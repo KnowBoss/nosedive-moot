@@ -33,7 +33,8 @@ jobs:
             # Only real trailers count, not a line in the message's prose; merge commits are checked too. Each sign-off
             # must be exactly `Name <email>`, and one of them must name the author's email, the whole address.
             signers=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "$c" | sed -n 's/^[^<>]*<\([^<>]*\)>[[:space:]]*$/\1/p')
-            if ! printf '%s\n' "$signers" | grep -qixF -- "$email"; then
+            # Fail closed: an empty author email or no well-formed sign-off never matches (two empty strings aren't a match).
+            if [ -z "$email" ] || [ -z "$signers" ] || ! printf '%s\n' "$signers" | grep -qixF -- "$email"; then
               echo "::error::$(git show -s --format='%h %s' "$c"): no Signed-off-by: for its author <$email>"
               bad=1
             fi

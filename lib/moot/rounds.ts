@@ -25,13 +25,9 @@ export type Gap = { code: "no-rounds" | "blockers" | "stale-head" | "unmooted-fi
 const invalid = (message: string) => new MootError(`moot: ${message}`, "invalid");
 
 /**
- * The PR's one spelling: `<owner>/<repo>#<n>` for GitHub (its link becomes that), or
- * `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>` for Azure DevOps (its `visualstudio.com` link too).
- * Every other link is refused, so two PRs never share one record.
- */
-/**
- * One Azure DevOps path segment in a single spelling: percent-decoded and lowercased, as Azure DevOps names are
- * case-insensitive, so `Repo` and `%52epo` are one repo. A segment that decodes to a separator is refused.
+ * One Azure DevOps path segment in a single spelling: percent-decoded, lowercased (Azure DevOps names are
+ * case-insensitive, so `Repo` and `%52epo` are one repo), then percent-encoded again, so the PR id moot returns is a
+ * link it takes back unchanged (`100%25` stays `100%25`). A segment that decodes to a separator is refused.
  */
 function segment(raw: string): string {
 	let text: string;
@@ -41,9 +37,14 @@ function segment(raw: string): string {
 		throw invalid("not a PR moot knows: a path segment of the link is badly encoded");
 	}
 	if (text === "" || /[/?#\\]/.test(text)) throw invalid("not a PR moot knows: a path segment of the link decodes to a separator");
-	return text.toLowerCase();
+	return encodeURIComponent(text.toLowerCase());
 }
 
+/**
+ * The PR's one spelling: `<owner>/<repo>#<n>` for GitHub (its link becomes that), or
+ * `https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<n>` for Azure DevOps (its `visualstudio.com` link too).
+ * Every other link is refused, so two PRs never share one record.
+ */
 export function normalizePr(pr: unknown): string {
 	if (typeof pr !== "string" || pr.trim() === "") throw invalid("give the PR as <owner>/<repo>#<n> or its GitHub or Azure DevOps link");
 	const text = pr.trim();
@@ -207,17 +208,24 @@ function line(value: unknown, what: string): string {
 	return value.trim();
 }
 
-const ISSUE_FORMS = "<owner>/<repo>#<n>, a GitHub issue or PR link, or an Azure DevOps work item link";
+const ISSUE_FORMS = "<owner>/<repo>#<n>, a GitHub issue link (/issues/<n>), or an Azure DevOps work item link";
 
 /**
  * A follow-up's issue, as one of the forms that name an issue by its id and can carry no token: `<owner>/<repo>#<n>`,
- * `https://github.com/<owner>/<repo>/issues/<n>` (or `/pull/<n>`), or
- * `https://dev.azure.com/<org>/<project>/_workitems/edit/<n>`. Anything else is refused, never trimmed to fit, and the
- * refused text is not echoed.
+ * `https://github.com/<owner>/<repo>/issues/<n>`, or `https://dev.azure.com/<org>/<project>/_workitems/edit/<n>`. A PR
+ * link is no issue, and the PR under review (`pr`) is never its own follow-up. Anything else is refused, never trimmed
+ * to fit, and the refused text is not echoed.
  */
-function issueLink(value: unknown, what: string): string {
+function issueLink(value: unknown, what: string, pr: string): string {
 	const text = typeof value === "string" ? value.trim() : "";
-	if (/^[\w.-]+\/[\w.-]+#\d+$/.test(text)) return text;
+	const self = (owner: string, repo: string, n: string) => {
+		if (`${owner}/${repo}#${Number(n)}`.toLowerCase() === pr) throw invalid(`${what}: the follow-up issue is the PR under review itself; file an issue for it`);
+	};
+	let m = /^([\w.-]+)\/([\w.-]+)#(\d+)$/.exec(text);
+	if (m) {
+		self(m[1]!, m[2]!, m[3]!);
+		return text;
+	}
 	let url: URL | undefined;
 	try {
 		url = new URL(text);
@@ -226,16 +234,19 @@ function issueLink(value: unknown, what: string): string {
 	if (url && url.protocol === "https:" && !url.port && !url.search && !url.hash) {
 		const host = url.hostname.toLowerCase();
 		const path = url.pathname.replace(/\/+$/, "");
-		if (host === "github.com" && /^\/[\w.-]+\/[\w.-]+\/(?:issues|pull)\/\d+$/.test(path)) return `https://github.com${path}`;
+		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)$/.exec(path))) {
+			self(m[1]!, m[2]!, m[3]!); // GitHub numbers issues and PRs alike: /issues/<the PR's n> is the PR
+			return `https://github.com${path}`;
+		}
 		if (host === "dev.azure.com" && /^\/[^/]+\/[^/]+\/_workitems\/edit\/\d+$/.test(path)) return `https://dev.azure.com${path}`;
 	}
 	throw invalid(`${what} needs the follow-up issue as ${ISSUE_FORMS}`);
 }
 
 /** Whether a stored issue is one of the forms `issueLink` takes, so a record edited by hand can't count a page as a follow-up. */
-function isIssueRef(issue: string | undefined): boolean {
+function isIssueRef(issue: string | undefined, pr: string): boolean {
 	try {
-		return issue !== undefined && issueLink(issue, "issue") === issue;
+		return issue !== undefined && issueLink(issue, "issue", pr) === issue;
 	} catch {
 		return false;
 	}
@@ -246,7 +257,7 @@ function isIssueRef(issue: string | undefined): boolean {
  * would widen the PR's scope); a blocker is fixed in the PR, never followed up; from round 2 on, a should-fix or nit is
  * followed up, never fixed in the PR.
  */
-function outcomeOf(raw: Record<string, unknown>, severity: Severity, round: number, what: string, required: boolean): Pick<Finding, "outcome" | "issue" | "why"> {
+function outcomeOf(raw: Record<string, unknown>, severity: Severity, round: number, what: string, required: boolean, pr: string): Pick<Finding, "outcome" | "issue" | "why"> {
 	if (raw.outcome === undefined || raw.outcome === null) {
 		if (required) throw invalid(`${what}: give an outcome, ${OUTCOMES.join(" or ")}`);
 		if (raw.issue !== undefined || raw.why !== undefined) throw invalid(`${what}: an issue or why goes with outcome follow-up`);
@@ -260,7 +271,7 @@ function outcomeOf(raw: Record<string, unknown>, severity: Severity, round: numb
 		return { outcome };
 	}
 	if (severity === "blocker") throw invalid(`${what}: a blocker is fixed in the PR, never followed up (if it doesn't block, record it as a should-fix)`);
-	const issue = issueLink(raw.issue, what);
+	const issue = issueLink(raw.issue, what, pr);
 	if (round === 1 && raw.why === undefined) throw invalid(`${what}: round 1 fixes everything in scope; a round-1 follow-up needs a why (how its fix would widen the PR's scope)`);
 	return { outcome, issue, ...(raw.why === undefined ? {} : { why: line(raw.why, `${what}: why`) }) };
 }
@@ -287,7 +298,7 @@ export function recordRound(source: Record<string, unknown>, now = new Date()): 
 			only(what, f, ["sage", "severity", "finding", "outcome", "issue", "why"]);
 			if (!SEVERITIES.includes(f.severity as Severity)) throw invalid(`${what}: severity must be ${SEVERITIES.join(", ")}, not ${JSON.stringify(f.severity ?? null)}`);
 			const severity = f.severity as Severity;
-			return { n: i + 1, sage: line(f.sage, `${what}: sage`), severity, finding: line(f.finding, `${what}: finding`), ...outcomeOf(f, severity, next, what, false) };
+			return { n: i + 1, sage: line(f.sage, `${what}: sage`), severity, finding: line(f.finding, `${what}: finding`), ...outcomeOf(f, severity, next, what, false, pr) };
 		});
 		const round: Round = { round: next, head, ...(moot === undefined ? {} : { moot }), at: now.toISOString(), findings };
 		rec.rounds.push(round);
@@ -313,7 +324,7 @@ export function settle(source: Record<string, unknown>): { record: PrRecord; rou
 			only(what, u, ["n", "outcome", "issue", "why"]);
 			const finding = round.findings.find((f) => f.n === u.n);
 			if (!finding) throw new MootError(`moot: round ${round.round} of ${pr} has no finding ${JSON.stringify(u.n ?? null)} (it has ${round.findings.length})`, "missing");
-			return { finding, outcome: outcomeOf(u, finding.severity, round.round, `round ${round.round} finding ${finding.n}`, true) };
+			return { finding, outcome: outcomeOf(u, finding.severity, round.round, `round ${round.round} finding ${finding.n}`, true, pr) };
 		});
 		for (const { finding, outcome } of updates) {
 			delete finding.issue;
@@ -369,7 +380,7 @@ export function verdict(rec: PrRecord, head: string) {
 			}
 			if (f.outcome === "follow-up") {
 				if (f.severity === "blocker") gaps.push({ code: "bad-outcome", round: r.round, finding: f.n, message: `${where} is followed up, but a blocker is fixed in the PR: ${f.finding}`, fix: `fix it in the PR and mark it (outcome fixed): ${settleCmd}` });
-				else if (!isIssueRef(f.issue) || (r.round === 1 && !f.why))
+				else if (!isIssueRef(f.issue, rec.pr) || (r.round === 1 && !f.why))
 					gaps.push({ code: "no-link", round: r.round, finding: f.n, message: `${where} is followed up with no valid issue link${r.round === 1 ? " or no why" : ""}: ${f.finding}`, fix: `give its issue (outcome follow-up, with its link as ${ISSUE_FORMS}${r.round === 1 ? " and why: how its fix would widen the PR's scope" : ""}): ${settleCmd}` });
 				continue;
 			}

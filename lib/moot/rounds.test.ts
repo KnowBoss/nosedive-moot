@@ -210,14 +210,36 @@ test("a refused PR link isn't echoed; an issue is taken only in a form that name
 			"https://bugs.example/",
 			"http://github.com/example/widgets/issues/40",
 			"https://github.com/example/widgets",
+			"https://github.com/example/widgets/pull/41",
 		]) {
 			assert.throws(() => recordRound(nit(bad)), (e: any) => e.code === "invalid" && /needs the follow-up issue as/.test(e.message) && !e.message.includes("s3cr3t") && !e.message.includes("bugs.example"), bad);
 		}
 		assert.equal(existsSync(roundsFile(normalizePr(PR))), false);
-		for (const good of ["example/widgets#40", ISSUE, "https://github.com/example/widgets/pull/41", "https://dev.azure.com/org/proj/_workitems/edit/7"]) {
+		for (const good of ["example/widgets#40", ISSUE, "https://dev.azure.com/org/proj/_workitems/edit/7"]) {
 			assert.doesNotThrow(() => recordRound({ ...nit(good), head: SHA(String(good.length % 10)) }), good);
 		}
 	}));
+
+test("the PR under review is never its own follow-up, as a short reference or as an issue link", () =>
+	withHome(() => {
+		const nit = (issue: string) => ({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue, why: WHY }] });
+		for (const self of ["example/widgets#12", "Example/Widgets#12", "https://github.com/example/widgets/issues/12"])
+			assert.throws(() => recordRound(nit(self)), /the PR under review itself/, self);
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue: ISSUE, why: WHY }] });
+		const file = roundsFile(normalizePr(PR));
+		const rec = JSON.parse(readFileSync(file, "utf8"));
+		rec.rounds[0].findings[0].issue = "example/widgets#12";
+		writeFileSync(file, JSON.stringify(rec));
+		assert.deepEqual(codes(check(SHA("a"))), ["no-link"], "a record edited to point at the PR itself reads as no link");
+	}));
+
+test("an Azure DevOps PR id moot returns is one it takes back unchanged", () => {
+	const id = normalizePr("https://dev.azure.com/org/100%25/_git/Repo/pullrequest/7");
+	assert.equal(id, "https://dev.azure.com/org/100%25/_git/repo/pullrequest/7");
+	assert.equal(normalizePr(id), id);
+	const spaced = normalizePr("https://dev.azure.com/Org/My%20Proj/_git/Repo/pullrequest/7");
+	assert.equal(normalizePr(spaced), spaced);
+});
 
 test("one Azure DevOps PR has one record however its link is spelled", () => {
 	const one = normalizePr("https://dev.azure.com/Org/My%20Proj/_git/Repo/pullrequest/7");
