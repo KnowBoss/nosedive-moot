@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MootError } from "./errors.ts";
@@ -48,7 +48,7 @@ function segment(raw: string): string {
 export function normalizePr(pr: unknown): string {
 	if (typeof pr !== "string" || pr.trim() === "") throw invalid("give the PR as <owner>/<repo>#<n> or its GitHub or Azure DevOps link");
 	const text = pr.trim();
-	const short = /^([\w.-]+)\/([\w.-]+)#(\d+)$/.exec(text);
+	const short = /^([\w.-]+)\/([\w.-]+)#(0*[1-9]\d*)$/.exec(text);
 	if (short) return `${short[1]}/${short[2]}#${Number(short[3])}`.toLowerCase();
 	let url: URL | undefined;
 	try {
@@ -60,11 +60,11 @@ export function normalizePr(pr: unknown): string {
 		const host = url.hostname.toLowerCase();
 		const path = url.pathname.replace(/\/+$/, "");
 		let m: RegExpExecArray | null;
-		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/.exec(path))) return `${m[1]}/${m[2]}#${Number(m[3])}`.toLowerCase();
-		if (host === "dev.azure.com" && (m = /^\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)$/.exec(path)))
+		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/pull\/(0*[1-9]\d*)$/.exec(path))) return `${m[1]}/${m[2]}#${Number(m[3])}`.toLowerCase();
+		if (host === "dev.azure.com" && (m = /^\/([^/]+)\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(0*[1-9]\d*)$/.exec(path)))
 			return `https://dev.azure.com/${segment(m[1]!)}/${segment(m[2]!)}/_git/${segment(m[3]!)}/pullrequest/${Number(m[4])}`;
 		const vs = /^([^.]+)\.visualstudio\.com$/.exec(host);
-		if (vs && (m = /^(?:\/defaultcollection)?\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(\d+)$/i.exec(path)))
+		if (vs && (m = /^(?:\/defaultcollection)?\/([^/]+)\/_git\/([^/]+)\/pullrequest\/(0*[1-9]\d*)$/i.exec(path)))
 			return `https://dev.azure.com/${segment(vs[1]!)}/${segment(m[1]!)}/_git/${segment(m[2]!)}/pullrequest/${Number(m[3])}`;
 	}
 	// The refused text isn't echoed: a link may carry a token in its query.
@@ -151,17 +151,38 @@ export function readRecord(pr: string): PrRecord {
 	return rec;
 }
 
-function writeRecord(rec: PrRecord): void {
+/**
+ * Replaces the record through a temp file: every byte written (a short write is retried, never renamed in) and synced
+ * to disk before the rename, and the temp file removed on any failure, so the last good record survives.
+ */
+type Write = (fd: number, data: Buffer, offset: number, length: number) => number;
+
+function writeRecord(rec: PrRecord, write: Write = (fd, data, offset, length) => writeSync(fd, data, offset, length)): void {
 	const file = roundsFile(rec.pr);
 	const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	const data = Buffer.from(`${JSON.stringify(rec, null, "\t")}\n`);
 	const fd = openSync(tmp, "wx", 0o600);
+	let renamed = false;
 	try {
-		writeSync(fd, `${JSON.stringify(rec, null, "\t")}\n`);
+		try {
+			for (let at = 0; at < data.length; ) {
+				const n = write(fd, data, at, data.length - at);
+				if (n <= 0) throw new MootError(`moot: writing ${file} made no progress; the last good record is kept`, "failed");
+				at += n;
+			}
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(tmp, file);
+		renamed = true;
 	} finally {
-		closeSync(fd);
+		if (!renamed) rmSync(tmp, { force: true });
 	}
-	renameSync(tmp, file);
 }
+
+/** For tests: `writeRecord` with a stand-in for `writeSync`. */
+export const writeRecordWith = (rec: PrRecord, write: Write) => writeRecord(rec, write);
 
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
@@ -221,7 +242,7 @@ function issueLink(value: unknown, what: string, pr: string): string {
 	const self = (owner: string, repo: string, n: string) => {
 		if (`${owner}/${repo}#${Number(n)}`.toLowerCase() === pr) throw invalid(`${what}: the follow-up issue is the PR under review itself; file an issue for it`);
 	};
-	let m = /^([\w.-]+)\/([\w.-]+)#(\d+)$/.exec(text);
+	let m = /^([\w.-]+)\/([\w.-]+)#(0*[1-9]\d*)$/.exec(text);
 	if (m) {
 		self(m[1]!, m[2]!, m[3]!);
 		return text;
@@ -234,11 +255,11 @@ function issueLink(value: unknown, what: string, pr: string): string {
 	if (url && url.protocol === "https:" && !url.port && !url.search && !url.hash) {
 		const host = url.hostname.toLowerCase();
 		const path = url.pathname.replace(/\/+$/, "");
-		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)$/.exec(path))) {
+		if (host === "github.com" && (m = /^\/([\w.-]+)\/([\w.-]+)\/issues\/(0*[1-9]\d*)$/.exec(path))) {
 			self(m[1]!, m[2]!, m[3]!); // GitHub numbers issues and PRs alike: /issues/<the PR's n> is the PR
 			return `https://github.com${path}`;
 		}
-		if (host === "dev.azure.com" && /^\/[^/]+\/[^/]+\/_workitems\/edit\/\d+$/.test(path)) return `https://dev.azure.com${path}`;
+		if (host === "dev.azure.com" && /^\/[^/]+\/[^/]+\/_workitems\/edit\/0*[1-9]\d*$/.test(path)) return `https://dev.azure.com${path}`;
 	}
 	throw invalid(`${what} needs the follow-up issue as ${ISSUE_FORMS}`);
 }

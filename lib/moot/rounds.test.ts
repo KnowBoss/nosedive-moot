@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { lockFile, normalizeHead, normalizePr, readRecord, recordRound, roundsDir, roundsFile, settle, verdict } from "./rounds.ts";
+import { lockFile, normalizeHead, normalizePr, readRecord, recordRound, roundsDir, roundsFile, settle, verdict, writeRecordWith } from "./rounds.ts";
 import { SHA, withHome } from "./test-home.ts";
 
 const PR = "example/widgets#12";
@@ -231,6 +231,37 @@ test("the PR under review is never its own follow-up, as a short reference or as
 		rec.rounds[0].findings[0].issue = "example/widgets#12";
 		writeFileSync(file, JSON.stringify(rec));
 		assert.deepEqual(codes(check(SHA("a"))), ["no-link"], "a record edited to point at the PR itself reads as no link");
+	}));
+
+test("number zero names no issue and no PR", () =>
+	withHome(() => {
+		for (const pr of ["example/widgets#0", "https://github.com/example/widgets/pull/0", "https://dev.azure.com/org/proj/_git/repo/pullrequest/0"])
+			assert.throws(() => normalizePr(pr), /not a PR moot knows/, pr);
+		assert.equal(normalizePr("example/widgets#012"), "example/widgets#12");
+		const nit = (issue: string) => ({ pr: PR, head: SHA("a"), findings: [{ sage: "cost", severity: "nit", finding: "x", outcome: "follow-up", issue, why: WHY }] });
+		for (const issue of ["example/widgets#0", "https://github.com/example/widgets/issues/0", "https://dev.azure.com/org/proj/_workitems/edit/0"])
+			assert.throws(() => recordRound(nit(issue)), /needs the follow-up issue as/, issue);
+	}));
+
+test("a short or failed write never replaces the last good record, and leaves no temp file", () =>
+	withHome(() => {
+		recordRound({ pr: PR, head: SHA("a"), findings: [{ sage: "risk", severity: "blocker", finding: "Leaks the token" }] });
+		const pr = normalizePr(PR);
+		const before = readFileSync(roundsFile(pr), "utf8");
+		const rec = readRecord(pr);
+		rec.rounds.push({ round: 2, head: SHA("b"), at: "1970-01-01T00:00:00.000Z", findings: [] });
+		// A writer that writes 7 bytes at a time: the whole record still lands.
+		writeRecordWith(rec, (fd, data, offset, length) => writeSync(fd, data, offset, Math.min(7, length)));
+		assert.equal(readRecord(pr).rounds.length, 2);
+		const after = readFileSync(roundsFile(pr), "utf8");
+		// A writer that stalls, then one that fails mid-way: the record is untouched, and no temp file is left.
+		rec.rounds.push({ round: 3, head: SHA("c"), at: "1970-01-01T00:00:00.000Z", findings: [] });
+		assert.throws(() => writeRecordWith(rec, () => 0), /made no progress/);
+		let calls = 0;
+		assert.throws(() => writeRecordWith(rec, (fd, data, offset) => (++calls > 1 ? (() => { throw new Error("ENOSPC"); })() : writeSync(fd, data, offset, 10))), /ENOSPC/);
+		assert.equal(readFileSync(roundsFile(pr), "utf8"), after);
+		assert.notEqual(after, before);
+		assert.deepEqual(readdirSync(roundsDir()).filter((f) => f.endsWith(".tmp")), []);
 	}));
 
 test("an Azure DevOps PR id moot returns is one it takes back unchanged", () => {
